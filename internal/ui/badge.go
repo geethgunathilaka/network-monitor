@@ -63,11 +63,42 @@ type Badge struct {
 type BadgeLink struct {
 	WiFi       bool
 	Signal     int    // Wi-Fi percent, -1 when Windows will not say
-	Weak       int    // the percent at which the signal counts as weak
+	RSSI       int    // Wi-Fi strength in dBm, 0 when unknown
 	Ping       string // "12 ms", or "—" without an answer
 	Slow       bool
+	Loss       int    // percent of pings lost lately, -1 when not known yet
+	HighLoss   int    // the loss that counts as bad
 	Router     string // the router's address on this network
 	RouterDown bool
+}
+
+// dbm is the signal strength in dBm and whether it was estimated: Windows maps its
+// percentage straight onto -100 to -50 dBm, which stands in when a driver gives no
+// reading. It is 0 when nothing is known.
+func (l BadgeLink) dbm() (int, bool) {
+	switch {
+	case l.RSSI < 0:
+		return l.RSSI, false
+	case l.Signal >= 0:
+		return l.Signal/2 - 100, true
+	}
+	return 0, false
+}
+
+// signalLevel is how many bars light up for a signal percentage, the same as on
+// the meter: four from 75%, three from 50%, two from 30%, one above nothing.
+func signalLevel(percent int) int {
+	switch {
+	case percent >= 75:
+		return 4
+	case percent >= 50:
+		return 3
+	case percent >= 30:
+		return 2
+	case percent > 0:
+		return 1
+	}
+	return 0
 }
 
 var (
@@ -79,66 +110,97 @@ var (
 
 // sizes at scale 1: the signal bars, the router mark, and the gaps around them
 const (
-	barsWide, routerWide   = 15.0, 12.0
-	linkGap, linkPad       = 7.0, 8.0
-	markGap                = 4.0
-	linkFont, routerFont   = 10.5, 9.5
-	widestPing, widestSign = "999 ms", "100%"
+	barsWide, routerWide     = 15.0, 12.0
+	linkGap, linkPad         = 8.0, 8.0
+	markGap                  = 4.0
+	linkFont, routerFont     = 10.5, 9.5
+	widestPing, widestSignal = "999 ms", "-100 dBm"
+	widestLoss               = "100% loss"
 )
 
-// signalWidth is the width at scale s of the bars and percentage, or of "LAN".
-func signalWidth(l BadgeLink, s float64) float64 {
-	f := face(true, linkFont*s)
-	if !l.WiFi {
-		return textWidth(f, "LAN")
+// signalText is "-62 dBm"; "~" marks an estimate.
+func signalText(l BadgeLink) string {
+	switch v, estimated := l.dbm(); {
+	case v == 0:
+		return "— dBm"
+	case estimated:
+		return "~" + itoa(v) + " dBm"
+	default:
+		return itoa(v) + " dBm"
 	}
-	return barsWide*s + markGap*s + textWidth(f, widestSign)
 }
 
-// linkWidth is the width of the link block at scale s. It allows for the widest
-// figures, so the block (and what follows it) does not move as the ping changes.
-func linkWidth(l BadgeLink, s float64) float64 {
-	f := face(true, linkFont*s)
-	ping := textWidth(f, widestPing) + 2*s // digits differ a little in width
-	if len(l.Ping) > len(widestPing) {
-		ping = textWidth(f, l.Ping)
+// SignalText is the Wi-Fi signal in words, the same wherever it is shown:
+// "-62 dBm (76%)".
+func SignalText(percent, rssi int) string {
+	t := signalText(BadgeLink{Signal: percent, RSSI: rssi})
+	if percent >= 0 {
+		t += " (" + itoa(percent) + "%)"
 	}
-	top := signalWidth(l, s) + linkGap*s + ping
+	return t
+}
+
+func lossText(l BadgeLink) string {
+	if l.Loss < 0 {
+		return "— loss"
+	}
+	return itoa(l.Loss) + "% loss"
+}
+
+// The block has two columns: signal over router, and ping over loss. Each is as
+// wide as its widest figures, so nothing moves while the readings change.
+func signalColumn(l BadgeLink, s float64) float64 {
+	f := face(true, linkFont*s)
+	top := textWidth(f, "LAN")
+	if l.WiFi {
+		top = (barsWide+markGap)*s + math.Max(textWidth(f, widestSignal), textWidth(f, signalText(l))) + 2*s
+	}
 	low := (routerWide+markGap)*s + textWidth(face(true, routerFont*s), l.Router)
-	return math.Max(top, low) + linkPad*s
+	return math.Max(top, low)
 }
 
-// drawLink draws the block with its left edge at x: signal and ping above, the
-// router below.
+func pingColumn(l BadgeLink, s float64) float64 {
+	big, small := face(true, linkFont*s), face(true, routerFont*s)
+	w := math.Max(textWidth(big, widestPing), textWidth(small, widestLoss)) + 2*s // digits differ a little in width
+	if len(l.Ping) > len(widestPing) {
+		w = math.Max(w, textWidth(big, l.Ping))
+	}
+	return w
+}
+
+// linkWidth is the width of the link block at scale s.
+func linkWidth(l BadgeLink, s float64) float64 {
+	return signalColumn(l, s) + linkGap*s + pingColumn(l, s) + linkPad*s
+}
+
+// drawLink draws the block with its left edge at x.
 func drawLink(img *image.RGBA, l BadgeLink, x, s float64) {
 	x += linkPad / 2 * s
-	f := face(true, linkFont*s)
+	f, small := face(true, linkFont*s), face(true, routerFont*s)
 	top, low := 11*s, 29*s
 	if l.WiFi {
+		lit := signalLevel(l.Signal)
 		colour := badgeGood
 		switch {
-		case l.Signal <= l.Weak:
+		case l.Signal < 30:
 			colour = badgeBad
-		case l.Signal < 55:
+		case l.Signal < 50:
 			colour = badgeWarn
 		}
-		// four bars, one lit for each quarter of the signal that has begun
 		for i := 0; i < 4; i++ {
 			c := badgeDim
-			if l.Signal > i*25 {
+			if i < lit {
 				c = colour
 			}
 			bx := x + float64(i)*4*s
 			fillRoundRect(img, bx, top+5*s-float64(i+1)*2.6*s, bx+3*s, top+5*s, 0.8*s, c)
 		}
-		percent := "—"
-		if l.Signal >= 0 {
-			percent = itoa(l.Signal) + "%"
-		}
-		drawText(img, f, x+(barsWide+markGap)*s, top, percent, Cream)
+		drawText(img, f, x+(barsWide+markGap)*s, top, signalText(l), Cream)
 	} else {
 		drawText(img, f, x, top, "LAN", Cream)
 	}
+
+	right := x + signalColumn(l, s) + linkGap*s
 	ping := Cream
 	switch {
 	case l.Ping == "—":
@@ -146,7 +208,16 @@ func drawLink(img *image.RGBA, l BadgeLink, x, s float64) {
 	case l.Slow:
 		ping = badgeWarn
 	}
-	drawText(img, f, x+signalWidth(l, s)+linkGap*s, top, l.Ping, ping)
+	drawText(img, f, right, top, l.Ping, ping)
+	loss := Cream
+	switch {
+	case l.Loss < 0:
+	case l.Loss >= l.HighLoss && l.Loss > 0:
+		loss = badgeBad
+	case l.Loss > 0:
+		loss = badgeWarn
+	}
+	drawText(img, small, right, low, lossText(l), loss)
 
 	// a little router: two aerials on a box
 	mark := color.RGBA{0x8f, 0xc7, 0xff, 0xff}

@@ -11,8 +11,8 @@ is now its own program.
 - **Meter** on the desktop: online or offline, live download and upload, ping,
   Wi-Fi signal, link speed, data used, the route (provider, router, this PC) and
   the latest line checks. Buttons: **Check line**, **Apps**, **Auto**.
-- **Taskbar badge**: the live speeds; beside them the Wi-Fi signal, ping and
-  router address; then the provider's logo and public address. It sits between the
+- **Taskbar badge**: the live speeds; beside them the Wi-Fi signal in dBm, the
+  router address, and the ping with packet loss over the last minute; then the provider's logo and public address. It sits between the
   weather icon and the Start button, and leaves out the provider, then more, when
   there is little room. It can hide while download and upload are both under
   50 kbps, and it stays off full-screen apps. Drag it to move it, click it for
@@ -53,7 +53,7 @@ it: choose *More info → Run anyway*.
 
 ```sh
 go test ./...
-go build -trimpath -ldflags "-H windowsgui -s -w -X main.version=v1.1.0" -o network-monitor.exe .
+go build -trimpath -ldflags "-H windowsgui -s -w -X main.version=v1.3.0" -o network-monitor.exe .
 ```
 
 Quit the running app before replacing its `.exe`.

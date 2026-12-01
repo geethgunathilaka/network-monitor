@@ -120,6 +120,7 @@ type netMonitor struct {
 	lookingUp  bool
 	nextLookup time.Time
 
+	statusAt   time.Time // when the lock screen widget's figures were last saved
 	speed      chan struct{}
 	copyAsk    chan struct{}
 	quick      chan struct{} // the meter button
@@ -693,7 +694,7 @@ func (n *netMonitor) details(now time.Time) string {
 		"Network: " + d.Name,
 	}
 	if d.WiFi && d.Signal >= 0 {
-		lines = append(lines, fmt.Sprintf("Wi-Fi signal: %d%% %s", d.Signal, d.SignalSub))
+		lines = append(lines, "Wi-Fi signal: "+ui.SignalText(d.Signal, n.rssi()))
 	}
 	return strings.ReplaceAll(strings.Join(lines, "\r\n"), "—", "-")
 }
@@ -783,7 +784,11 @@ func (n *netMonitor) publish(cfg config.Config) {
 	d := n.view(cfg, now)
 	st := n.mon.Stats()
 
-	setTitle(n.menu.state, d.Status+" · "+d.Name+channelLabel(n.wifi, d.WiFi))
+	state := d.Status + " · " + d.Name + channelLabel(n.wifi, d.WiFi)
+	if d.WiFi && d.Signal >= 0 {
+		state += " · " + ui.SignalText(d.Signal, n.rssi())
+	}
+	setTitle(n.menu.state, state)
 	ping := "Ping: waiting"
 	if n.mon.State() == netmon.Online {
 		ping = fmt.Sprintf("Ping %s (average %s, jitter %s, %.0f%% loss)", netmon.Millis(st.Last), netmon.Millis(st.Avg), netmon.Millis(st.Jitter), st.Loss)
@@ -801,6 +806,11 @@ func (n *netMonitor) publish(cfg config.Config) {
 	tip := fmt.Sprintf("%s · %s · ↓ %s %s", d.Status, d.Ping, d.Down, d.DownUnit)
 	n.app.setNetwork(&d, tip, trayState(n.mon.State()))
 
+	if now.Sub(n.statusAt) >= statusEvery {
+		n.statusAt = now
+		_ = n.status(now, d.Name != "No network" && !d.WiFi, d.Signal).Save(dataPath("status.json"))
+	}
+
 	n.gate.Min, n.gate.Hold = float64(cfg.NetBadgeMinKbps)*1000, badgeHold
 	active := n.gate.Show(now, n.down, n.up)
 	if cfg.NetBadge && (active || !cfg.NetBadgeHideQuiet) {
@@ -812,8 +822,15 @@ func (n *netMonitor) publish(cfg config.Config) {
 			}
 		}
 		if cfg.NetBadgeLink {
-			l := &ui.BadgeLink{WiFi: d.WiFi || (n.adapter != nil && n.adapter.WiFi), Signal: d.Signal, Weak: cfg.NetWeakSignalPercent,
-				Ping: d.Ping, Slow: n.mon.IsSlow(), Router: p.RouterIP, RouterDown: p.Router == ui.LinkDown}
+			l := &ui.BadgeLink{WiFi: d.WiFi || (n.adapter != nil && n.adapter.WiFi), Signal: d.Signal,
+				Ping: d.Ping, Slow: n.mon.IsSlow(), Loss: -1, HighLoss: int(cfg.NetSlowLossPercent),
+				Router: p.RouterIP, RouterDown: p.Router == ui.LinkDown}
+			if d.WiFi && n.wifi != nil {
+				l.RSSI = n.wifi.RSSI
+			}
+			if state := n.mon.State(); state == netmon.Online || state == netmon.Offline {
+				l.Loss = int(st.Loss + 0.5)
+			}
 			b.Link = l
 		}
 		n.app.overlay.ShowBadge(b, cfg.NetBadgeX, cfg.NetBadgeY)
@@ -834,6 +851,36 @@ func channelLabel(w *wifiInfo, shown bool) string {
 		return ""
 	}
 	return fmt.Sprintf(" (channel %d)", w.Channel)
+}
+
+// rssi is the Wi-Fi strength in dBm, 0 when unknown.
+func (n *netMonitor) rssi() int {
+	if n.wifi == nil {
+		return 0
+	}
+	return n.wifi.RSSI
+}
+
+const statusEvery = 10 * time.Second
+
+// status is what the lock screen widget shows.
+func (n *netMonitor) status(now time.Time, wired bool, signal int) netmon.Status {
+	st := n.mon.Stats()
+	s := netmon.Status{At: now, State: "Checking", Provider: n.internet.ISP, Wired: wired, Signal: signal,
+		RSSI: n.rssi(), PingMs: -1, Loss: -1, Today: n.usage.Today(now).Sum()}
+	switch n.mon.State() {
+	case netmon.Online:
+		s.State, s.PingMs, s.Loss = "Online", int(st.Last.Milliseconds()), int(st.Loss+0.5)
+		if n.mon.IsSlow() {
+			s.State = "Slow"
+		}
+	case netmon.Offline:
+		s.State, s.Loss = "Offline", int(st.Loss+0.5)
+	}
+	if c, ok := n.history.Latest(n.internet.ISP); ok {
+		s.CheckDown, s.CheckUp = c.Down, c.Up
+	}
+	return s
 }
 
 // testAlert shows what a "down" warning looks like.

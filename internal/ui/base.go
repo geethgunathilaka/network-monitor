@@ -108,10 +108,21 @@ func face(strong bool, px float64) font.Face {
 	return fc
 }
 
-func textWidth(f font.Face, s string) float64 { return float64(font.MeasureString(f, s)) / 64 }
+// A font face may not be used from two goroutines at once: it crashes. Windows
+// are drawn from more than one, with the same cached faces, so every use of a face
+// goes through textWidth or drawText, one at a time.
+var textMu sync.Mutex
+
+func textWidth(f font.Face, s string) float64 {
+	textMu.Lock()
+	defer textMu.Unlock()
+	return float64(font.MeasureString(f, s)) / 64
+}
 
 // drawText draws s with its vertical centre at cy.
 func drawText(img *image.RGBA, f font.Face, x, cy float64, s string, c color.RGBA) {
+	textMu.Lock()
+	defer textMu.Unlock()
 	m := f.Metrics()
 	base := cy + (float64(m.Ascent)-float64(m.Descent))/64/2
 	d := &font.Drawer{Dst: img, Src: image.NewUniform(c), Face: f, Dot: fixed.Point26_6{X: fixed.Int26_6(x * 64), Y: fixed.Int26_6(base * 64)}}
